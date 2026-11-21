@@ -36,6 +36,18 @@ Default **`char` is signed**. Little-endian. Integer promotions go to
 16-bit `int`. `short` is 16-bit (same home as `int`). Struct members:
 `offset += size` (no 2-byte ABI holes).
 
+**Conversions.** An unsuffixed decimal that does not fit in signed `int`
+is `long`: `32768` is a 4-byte push. `32768U` and `0x8000` stay
+`unsigned int`, so `(long)0x8000` is 32768. The operation wraps in its
+result type, then a conversion widens: a signed source sign-extends, an
+unsigned source zero-extends. `(long)(16384 * 2)` is −32768. `1L + (3 - 5)`
+is −1. `/` and `%` convert both operands to the result type first
+(`(-1) / 2u` is 32767). Unary `~` and unary `-` promote a `char` to `int`
+first (`(long)~(unsigned char)0` is −1); a byte-only consumer keeps the
+low byte after that. A right shift of a negative signed value stays
+arithmetic when the count is unsigned. A pointer difference is a signed
+element count (Primitives).
+
 **Unsigned bitfields** (classic 8085 emit): pack **LSB-first** in the
 declared unit (`unsigned` → 16-bit, `unsigned long` → 32-bit). Adjacent
 fields share a unit; a field that does not fit starts a new unit.
@@ -481,6 +493,7 @@ for two `ld hl,(de)`. `EXTERN` from `libsrc/l/sccz80/8080.lst` (pulled in by
 | `if (p)` pointer / `== NULL` | `ld a,h` / `or l` |
 | `if (c)` byte | `ld a,c` (or `(hl)`) / `or a` |
 | signed `c < 0` / `c >= 0` (8-bit) | `ld a,c` / `rla` / `jp c` (or `or a` / `jp m`). Do **not** `cp 0` — C after `cp 0` is never set, so `jp c` never takes |
+| signed byte `<` / `>` / `<=` / `>=` | Sign-extend both, then `sub hl,bc` / `jp k` (K paragraph). Against a constant: `xor 0x80` / `cp (K^0x80)`. Raw `cp` is unsigned. Two `unsigned char` values: `ld a,x` / `cp y` |
 | `a && b` / `a \|\| b` | Short-circuit; skip the second arm. Side-effecting operands **must not** run when skipped. Each arm writes Z. Cheap int test before a float/call. **As a value** (`int x = a && b`): each leg jumps to a join that writes 0 or 1 (boolean-of-equality). A leftover Z is only the branch form |
 | `x + y` (16) | `add hl,de` or `add hl,bc` |
 | word already in BC or DE `+ K` | `ld hl,K` / `add hl,bc` (or `de`). Do not copy the pair to HL and then add a second pair. `word - K` while BC is live: `ld de,-K` / `add hl,de` |
@@ -498,13 +511,14 @@ for two `ld hl,(de)`. `EXTERN` from `libsrc/l/sccz80/8080.lst` (pulled in by
 | `*p` / `*p =` (byte) | pointer in HL: `ld a,(hl)` / `ld (hl),a` (or `(de)` if A-only) |
 | `p->field` | Pointer in HL: `ld de,hl+off` (off unsigned 8-bit) then `(de)`. Pointer already in DE: `ld hl,off` / `add hl,de` (or `ex de,hl` first). Off > 255: `ld hl,nn` / `add hl,de` |
 | `p++` (byte / word ptr) | `inc de` / `inc de` twice (or `ld hl,2` / `add hl,de`). **`inc`/`dec` on a pair are ±1 byte, not ±element** |
+| `p - q` | Signed element count (Conversions). Byte pointers: `sub hl,bc`. Power-of-two element size: that difference, then arithmetic `>>` (`sra`). Any other size: signed `l_div`. `(int *)0 - (int *)10` is −5 |
 | `*p++ = byte` | **`ld (de+),a`** (saccharine). Word: `ld (de),hl` then `inc de` twice |
 | `v[i]++` byte RMW, value unused | `&v[i]` in **HL**: **`inc (hl)`** — one op, no load/store back. Only when the C never reads the updated value. `inc (hl)` / `dec (hl)` write **Z**; a following `== 0` uses that Z — do not reload and `or a`. If the old value is used (`tmp = v[i]++`), read it first (`ld a,(hl)` / then the RMW). Word RMW keeps the address in DE: `ld hl,(de)` / `inc hl` / `ld (de),hl` |
 | `s << 1` (16) | `add hl,hl` |
 | `s << n` n const 2…7 | repeated `add hl,hl` |
 | `u << 8` / `u >> 8` unsigned 16 | **byte move**: `ld h,l` / `ld l,0`; `ld l,h` / `ld h,0`. Not eight `add hl,hl` |
 | `u >> 12` unsigned 16 | `>>8` then two `sra hl` + clear H7, or `ld a,h` / four logical `>>` |
-| signed `s >> 1` | `sra hl` (**Z unchanged**) |
+| signed `s >> 1` | `sra hl` (**Z unchanged**). An unsigned count stays arithmetic (Conversions) |
 | unsigned `u >> 1` | `sra hl`; force H bit 7 clear (**Z unchanged**) |
 | 8-bit logical `>> n` | **`rra`×n is not a logical shift** (`rra` is rotate-through-carry). n≤4: `rlca`×n then `and ((1<<(8-n))-1)`; or `and a` **before each** `rra`. 16-bit logical: `sra hl` with H=0, or `sra hl` + `ld a,$7f; and h` |
 | variable `u << n` / `u >> n` (n live, 1…15) | n in B: `add hl,hl` or logical `>>`; `dec b` / `jp nz`. n==0 is a no-op |
@@ -517,7 +531,7 @@ for two `ld hl,(de)`. `EXTERN` from `libsrc/l/sccz80/8080.lst` (pulled in by
 | `int * int` | shift-add for small constants; else `call l_mult` (HL = DE×HL) |
 | `x * 2` / `* 3` / `* 5` / `* 8` / `* 10` / `* 25` | `*8`=`add hl,hl`×3; `*10`=`*8+*2`; `*25`=`*16+*8+*1`. Do not `l_mult` these in a hot loop |
 | `(unsigned long)a * (unsigned long)b` of two 16-bit values | **16×16→32** (`l_mult_ulong`), then keep DEHL. `l_mult` (16×16→16) is a miscompile |
-| signed `/` `%` | `call l_div` unless power-of-two |
+| signed `/` `%` | `call l_div` unless power-of-two. Both operands are already in the result type (Conversions) |
 | unsigned `/` `%` | `call l_div_u` unless power-of-two |
 | both `/` and `%` of same ops | **one** helper; take quot and rem |
 | `x % 2` | `ld a,l` / `and 1` — not `l_div` |
@@ -527,16 +541,16 @@ for two `ld hl,(de)`. `EXTERN` from `libsrc/l/sccz80/8080.lst` (pulled in by
 | signed `v / (1<<n)` | C rounds **toward zero**. `sra hl` rounds toward −∞. If v<0, add `(1<<n)-1` then `sra` n times. `%` = v − quot×(1<<n) |
 | Stack word whose consumer is **BC** | DE dead: `ld de,sp+N` / `ld hl,(de)` / `ld bc,hl`. HL and BC then hold the same word — do not reload it into HL. Not a byte walk into BC |
 | Word store, pointer already in **HL**, value is the top stack word | `pop de` / `ex de,hl` / `ld (de),hl`. `pop hl` destroys the pointer. There is no `ld (hl),de` |
-| `long` AND / OR / XOR with a zero-extended byte | Do not build a 4-byte zero. AND masks L, then clears H and DE. OR and XOR change only L. Read a slotted byte with one `(hl)`. ADD/SUB of a **sign-filled** or **left-shifted** operand does not fold — the carry chain needs the full value |
+| `long` AND / OR / XOR with a byte | An **unsigned** byte zero-extends: do not build a 4-byte zero. AND masks L, then clears H and DE. OR and XOR change only L. A **signed** byte sign-extends; do not clear DE. Read a slotted byte with one `(hl)`. ADD/SUB of a **sign-filled** or **left-shifted** operand does not fold — the carry chain needs the full value |
 | LE `*(WORD *)p` | pointer in DE: `ld hl,(de)` — 8085 is little-endian, unaligned is legal |
 | LE `*(DWORD *)p` | Pointer in DE: `ld hl,(de)` (low) / park / `inc de`×2 / `ld hl,(de)` (high) / `ex de,hl` / restore low. Pointer in HL: `ex de,hl` then the same. Stack slot: two `ld de,sp+N` at the **current** depth (Offset invariant). `l_glong` last resort (Helpers). Not a byte-shift chain |
 | `*p++ = (BYTE)val; val >>= 8` | `ld (de),a` with A=L; `inc de`; then **logical** byte slide L←H←E←D, D=0 (unsigned). Not `sra hl` |
 | Range `c >= 'A' && c <= 'Z'` | `ld a,c` / `cp 'A'` / `jp c` / `cp 'Z'+1` / `jp nc` — 8-bit, unsigned |
 | `float /` | A literal constant divisor is `* (float32)(1/literal)`; the left operand of `/` stays the left factor. A runtime divisor stays restoring `l_f32_div` (`library-math32`), not inv×mul and not `hist/` inv. The reciprocal multiply rounds differently from restoring `/`, and it is not a reassociation |
 | `1.0 / x` | restoring `/` (`m32_fsdiv` or public `m32_fsinv_fastcall` — same bridge). Do not call `asm/<cpu>/hist/f32_fsinv.asm` |
-| Counted 16-bit loop | `cpu-8085` §5. Flat `ld bc,N-1` / `jp nk`, or nested `dec bc` / `inc b` / `inc c`. Both are valid. Do not mix them. **Not** C `n--` → `jp nk` |
+| Counted 16-bit loop | `cpu-8085` §5. Flat `ld bc,N-1` / `dec bc` / `jp nk`, or nested `dec bc` / `inc b` / `inc c`. Both are valid. Do not mix them. **Not** C `n--` → `jp nk`. A private unread countdown with a positive constant trip count uses the flat K form, including when N is 1..255. Only `dec bc` sets K on the step to −1. Trip count 1: Loops |
 | Counted loop that **may run 0 times** | Test the counter **before** decrement (`ld a,h; or l; jp z,done` then body then `dec hl`). `dec; jp z` runs n−1 times and underflows when n=0 |
-| 8-bit counted loop | `dec b` / `jp nz` (opcode `10` is `sra hl`). A down-count whose seed is 1..255, tested for zero **after** its own decrement, is this form — not a 16-bit home |
+| 8-bit counted loop | `dec b` / `jp nz` (opcode `10` is `sra hl`). A down-count the body **reads**, or whose bound is not a private positive literal, seeded at 1..255 and tested for zero after its own decrement, is this form. A private unread countdown stays the K latch (Counted 16-bit loop) |
 | C `n == 0` / post-dec to zero | A test that **writes Z** |
 | `switch` | compare chain (tiny dense enum) or address table via HL; no `jp (ix)` |
 | `goto` | `jp` (cost assembler `jr` as 3-byte `jp`) |
@@ -601,7 +615,7 @@ C (`static` / file-scope vs automatic) — a hot loop does not justify BSS.
 
 | Shape | C | 8085 |
 |-------|---|------|
-| `for (i=lo; i<hi; ++i)` unsigned | `i < SIZE` | Condition is **unsigned** `<` → **C**, not K. Do not use a signed `jp k` |
+| `for (i=lo; i<hi; ++i)` unsigned | `i < SIZE` | When the index is live, the condition is **unsigned** `<` → **C**, not K. A private unread counter with a positive constant trip count is the K latch (Primitives) |
 | Nested `for` inner reinit | `for (r) for (k) for (i)` | Each inner counter **and** bound is re-derived at the start of that inner body. A spent inner BC/DE is not the next inner start. Outer `k` that indexes `regs[k]` must be rebuilt every outer step |
 | `for (k=n; k>0; k-=s)` | subtract const | Keep `k` in BC/DE; subtract; test **Z** or unsigned `>` via C |
 | `for (d=min; d<=max; d+=2)` | step 2 | `inc de` / `inc de` (or `inc l` twice if H is known 0 and no wrap) |
@@ -616,6 +630,7 @@ C (`static` / file-scope vs automatic) — a hot loop does not justify BSS.
 | `goto L` | labelled loop | `jp L`. Counted `j+=1; if (j<n) goto L` is an 8-bit `inc c` / `ld a,c` / `cp n` / `jp c` (unsigned) |
 | `do { … } while (n)` fill | counted body | Count in B/C; `dec b` / `jp nz`. Body often a byte store through HL |
 | `do { … } while (0)` | statement macro | Not a loop — emit the body once |
+| Constant trip count 1 | `for (i = 0; i < 1; ++i)` | Not a loop. Emit the body once. If `i` is live afterwards, set it to the bound |
 | `if (1)` / `if (0)` / constant `?:` | compile-time condition | Emit the taken arm only — no branch, no park for the untaken side |
 | `while (p < end)` pointers | byte/word walk vs sentinel | **Unsigned** `<` on the addresses: **C**. End in BC, p in HL/DE |
 | Nested run-length | inner `while` equal bytes, cap 255 | Outer in-cursor **HL**, out-cursor **DE**, run in **C**. Inner: `ld a,(hl)` / `cp v` / `inc hl` / `inc c` / stop on Z of `inc c` (wrap 255→0) or mismatch |
@@ -668,7 +683,7 @@ C (`static` / file-scope vs automatic) — a hot loop does not justify BSS.
 | Zero-extend via `(unsigned)` | `(unsigned long)(unsigned)i` | HL truncated; `ld de,0` — not sign-extend |
 | Narrowing store | `(signed char)(v>>k)` / `(unsigned char)` | **One** byte `ld (de),a` or `ld (hl),a`. Must not write the neighbour |
 | Unsigned bitfield RMW | `r->rate++`; `r->flag=1` | LSB-first in the unit. Extract = shift + mask; insert = `and ~mask` / `or`. Keep the unit live across a burst of field writes |
-| `~b` 16-bit | `~b` in a mix | `ld a,l` / `cpl` / `ld l,a`; same for H. 8-bit: `cpl` A |
+| `~b` 16-bit | `~b` in a mix | `ld a,l` / `cpl` / `ld l,a`; same for H. A `char` operand promotes to `int` first (Conversions). 8-bit result: `cpl` A |
 
 ### Structs, pointers, calls
 
@@ -680,7 +695,7 @@ C (`static` / file-scope vs automatic) — a hot loop does not justify BSS.
 | Intrusive circular list | `n->prev=p; n->next=p->next; p->next->prev=n; p->next=n` | `next`/`prev` are **word** cursors in DE. Four stores. Self-end: `end->next = end`. Do not linear-search an array |
 | Nested chase | `p->next->value` | Load `next` into DE first, then field. One live struct pointer at a time |
 | Sorted insert | `item <= key` on unsigned ticks | **Unsigned** compare. 16-bit: `sub hl,bc` **C**/Z. 32-bit: high then low through A. Equality sentinel first if the C tests it |
-| Width-1 count / status | `uint8_t n++;` / `int8_t ok` | **8-bit**: `inc c` / `dec c`, not 16-bit `inc hl`. Return **L only; H dead.** Signed 8-bit compare in A (`cp` / `jp m` / `or a`) |
+| Width-1 count / status | `uint8_t n++;` / `int8_t ok` | **8-bit**: `inc c` / `dec c`, not 16-bit `inc hl`. Return **L only; H dead.** Ordered signed compare: Primitives. Zero-test is `or a` |
 | Owner back-pointer | `void *owner` | Stored pointer (2 bytes). Load DE; do not synthesise `offsetof` unless the source does |
 | `* const` pointer param | `T * const p` | Pointer value is const, not the object. Still a stack/DE home |
 | `volatile` members | list/queue/lock fields | Reload after every sequence point and after `call`. Parking in BC/DE is a miscompile across a yield or ISR |
