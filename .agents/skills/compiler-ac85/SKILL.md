@@ -152,7 +152,8 @@ access.
 pointer parameter after a `call` revives the **original** address — the
 stepped value was never written back to that slot. Either keep the stepped
 pointer in its own stack slot and reload that, or step in registers only
-across call-free stretches.
+across call-free stretches. Stepping a **copy** steps that copy:
+`q = p; *q++ = x; return p` returns the original `p`.
 
 **A value survives an op only if its register is not in that op's effect
 set.** A `call` clobbers **A F BC DE HL**; a library helper preserves only
@@ -202,7 +203,7 @@ DEHL.
 
 `__stdc`: reverse stacked args. `__z88dk_fastcall`: last scalar already in
 HL (or DEHL if 32-bit). `__z88dk_callee`: callee pops (use `pop af` **only**
-to discard a word).
+to discard a word). `__naked`, `__critical`, and `__interrupt`: Structs.
 
 | Return | Location |
 |--------|----------|
@@ -493,7 +494,7 @@ for two `ld hl,(de)`. `EXTERN` from `libsrc/l/sccz80/8080.lst` (pulled in by
 | `if (p)` pointer / `== NULL` | `ld a,h` / `or l` |
 | `if (c)` byte | `ld a,c` (or `(hl)`) / `or a` |
 | signed `c < 0` / `c >= 0` (8-bit) | `ld a,c` / `rla` / `jp c` (or `or a` / `jp m`). Do **not** `cp 0` — C after `cp 0` is never set, so `jp c` never takes |
-| signed byte `<` / `>` / `<=` / `>=` | Sign-extend both, then `sub hl,bc` / `jp k` (K paragraph). Against a constant: `xor 0x80` / `cp (K^0x80)`. Raw `cp` is unsigned. Two `unsigned char` values: `ld a,x` / `cp y` |
+| signed byte `<` / `>` / `<=` / `>=` | Sign-extend both, then `sub hl,bc` / `jp k` (K paragraph). Against a constant: `xor 0x80` / `cp (K^0x80)`. Raw `cp` is unsigned. Two `unsigned char` values, and any two sides known to lie in 0…255 (a zero-extended byte, or a word defined only by constants in that range, including `s ? ' ' : '!'`): `ld a,x` / `cp y`. That constant stays a byte. One side already in A: park the other in E and `cp e` |
 | `a && b` / `a \|\| b` | Short-circuit; skip the second arm. Side-effecting operands **must not** run when skipped. Each arm writes Z. Cheap int test before a float/call. **As a value** (`int x = a && b`): each leg jumps to a join that writes 0 or 1 (boolean-of-equality). A leftover Z is only the branch form |
 | `x + y` (16) | `add hl,de` or `add hl,bc` |
 | word already in BC or DE `+ K` | `ld hl,K` / `add hl,bc` (or `de`). Do not copy the pair to HL and then add a second pair. `word - K` while BC is live: `ld de,-K` / `add hl,de` |
@@ -722,7 +723,10 @@ C (`static` / file-scope vs automatic) — a hot loop does not justify BSS.
 | `enum` / small `Boolean` | `int` on the stack | 2 bytes stacked; values often fit in A for `cp` |
 | `register` | storage-class hint | BC/DE only. Ignore if it parks a live value in HL/A |
 | Path / class tests | `IsUpper` / `IsDigit` / `c=='/'` | 8-bit `cp` ranges in A |
-| Critical section / context save | `di` around a sequence; save regs to a TCB | 8085: `di`/`ei`. **`ei` enables after the next instruction**, so `ei` / `ret` returns without an interrupt. Save IFF with **`rim`/`sim`**, not `ld a,i`. Save **AF BC DE HL** and SP via `ld (de),hl` into the TCB. **No** `exx`, IX, IY, `reti`. If existing port asm uses those, keep the C shapes and replace the asm |
+| Critical section / context save | `di` around a sequence; save regs to a TCB | 8085: `di`/`ei`. **`ei` enables after the next instruction**, so `ei` / `ret` returns without an interrupt. Save IFF with **`rim`/`sim`**, not `ld a,i`. Save **AF BC DE HL** and SP via `ld (de),hl` into the TCB. **No** `exx`, IX, IY, `reti`. If existing port asm uses those, keep the C shapes and replace the asm. z88dk `__critical` is the next row |
+| `__critical` | function, or `__critical { … }` | `call l_push_di` on entry and `call l_pop_ei` on every edge out (`EXTERN l_push_di` / `l_pop_ei`, bodies `asm_cpu_push_di` / `asm_cpu_pop_ei`). `rim` reads the enable flag; the helper saves it and restores it. A bare `di` / `ei` enables on the way out. The status word is the top stack slot: every later `ld de,sp+N` is +2 while it is live, and a `pop` must not take it. `l_pop_ei` runs before the epilogue reads the return address. Both helpers rewrite **AF** and **BC** and restore HL and DE. A slotless home in B, C, or BC does not cross them. A nested statement is another pair |
+| `__interrupt` | handler | Bare handler: `ei` (enables after the next instruction), then `push af` / `push bc` / `push de` / `push hl`. Epilogue: `pop hl` / `pop de` / `pop bc` / `pop af` / `ret`. `__interrupt(n)` ends `ei` / `ret`. `__critical __interrupt` ends `ret` and does not `ei`. No `reti`, IX, or IY |
+| `__naked` | on the definition | Body only. No prologue, no epilogue, no frame, no compiler `ret`. The attribute applies when the prototype omits it |
 
 ### Float kernels
 
@@ -734,6 +738,11 @@ float in BSS to “free” DEHL.
 the prototype says so. An IEEE32 whose only reader is that helper is
 `push de` / `push hl`. Do not `ld bc,hl` in front of the push.
 Enter `l_f32_add` / `sub` / `mul` / `div` with `call` (Frames).
+
+A float literal cast to an integer is that truncated integer in the
+result width. `(_Float16)` of a float literal is an f16 literal.
+A `_Float16` operation whose other operand is a double literal stays
+in `_Float16`.
 
 **The outer operator keeps its C operands.** `k * (a + b)` and
 `k - (a + b)` push **k**, then evaluate the parenthesized right into
@@ -1210,7 +1219,7 @@ flag side effects: **`cpu-8085`**.
 | `neg` | Z80 `ED 44`. 8-bit negate is `cpl` / `inc a`; 16-bit is `cpl` both / `inc hl` |
 | `cp (bc)` / `cp (de)` / `and (de)` / `add a,(bc)` | ALU memory operand is `(hl)` only |
 | Word cursor in BC | No `ld hl,(bc)` |
-| Z80 `bit n,r` / `ld a,i` / `exx` / IX / IY | Not on 8085 — even if accompanying port asm uses them. IFF is `rim`/`sim`; critical is `di`/`ei` |
+| Z80 `bit n,r` / `ld a,i` / `exx` / IX / IY | Not on 8085 — even if accompanying port asm uses them. IFF is `rim`/`sim`. A hand-written region is `di`/`ei`. z88dk `__critical` is `l_push_di` (Structs) |
 | `jp k` after `dec rp` for `== 0` | K sets on rollover 0→`$FFFF`, not at 0 (`cpu-8085` §5) |
 | `jp k` for unsigned `<` | Unsigned order is **C** after `sub hl,bc` |
 | `pop af` as return address or 16-bit temp | F bit 3 hardwired 0 |
